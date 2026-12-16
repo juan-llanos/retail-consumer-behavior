@@ -4,7 +4,7 @@
 
 ## Overview
 
-This project asks four related questions about retail customer behavior: which households are currently most valuable and how often do they buy (RFM), does clustering find segments beyond simple RFM quartiles (clustering), how consistently households stay active over time (cohorts), and do marketing campaigns actually change spending — or would spending look the same without them (campaign effectiveness).
+This project asks four related questions about retail customer behavior: which households are currently most valuable and how often do they buy (RFM), does clustering find segments beyond simple RFM quintile scores (clustering), how consistently households stay active over time (cohorts), and do marketing campaigns actually change spending — or would spending look the same without them (campaign effectiveness).
 
 The core of the project runs entirely on one dataset ( dunnhumby's *The Complete Journey* ) loaded into a properly normalized PostgreSQL database and queried with SQL wherever SQL is the natural tool, with pandas and scikit-learn taking over for scoring, scaling, and modeling. Two additional questions the core dataset can't answer cleanly — funnel conversion (no session-level events) and true A/B testing (campaign targeting isn't randomized) — are answered instead by two small, self-contained microcases on their own purpose-built datasets, rather than forcing dunnhumby to simulate data it doesn't have.
 
@@ -39,6 +39,7 @@ Notebook 05 shows why this matters: targeted households spend about twice as muc
 │   └── 07_ab_testing_microcase.ipynb
 ├── outputs/
 │   └── figures/                                          # PNGs saved by notebooks 03, 04, 05, and 06
+├── run_pipeline.py          # Re-runs the notebooks in order (see Running the Pipeline)
 ├── .env                     # PostgreSQL credentials (excluded from git)
 ├── .env.example             # Template for .env — safe to commit
 ├── .gitignore
@@ -71,7 +72,7 @@ dunnhumby is a third-party public dataset, not one generated for this project, s
 |---|---|---|---|
 | 01 | **Data Setup & Loading** | Audits all 8 raw dunnhumby CSVs (dtypes, nulls, duplicates, anomalous values) before assuming a schema; corrects the whitespace-as-null and exact-duplicate issues above; designs and loads an 8-table PostgreSQL schema with primary/foreign keys grounded in what the audit actually found. | Data auditing, PostgreSQL DDL design, chunked & `COPY` bulk loading, referential-integrity verification |
 | 02 | **RFM** | Builds a household-level RFM table (2,500 households) directly in SQL; scores Recency/Frequency/Monetary by quintile, validates strict monotonicity across all three scores, and applies a rule-based segmentation (Champions, At Risk, Lost…) as a descriptive baseline — while surfacing its own limitation (quintile scores rank each household against everyone else, not against its own buying rhythm) as one concrete reason a clustering notebook follows. | SQL CTEs, `pd.qcut` quantile scoring, IQR outlier detection |
-| 03 | **Clustering** | Tests whether clustering finds segments beyond RFM quartiles, and how clearly separated they are. K-means on scaled RFM features, k chosen via elbow + silhouette (LOOCV deliberately not used — it doesn't apply without a target variable). Runs the full pipeline twice, with and without outliers, to diagnose K-means' sensitivity to extreme spenders, then combines both results into a final 4-tier segmentation that preserves outliers as an explicit "Elite/Outlier" tier instead of letting them distort the other clusters. | `StandardScaler`, K-means, elbow method, silhouette score, outlier-sensitivity comparison |
+| 03 | **Clustering** | Tests whether clustering finds segments beyond RFM quintile scores, and how clearly separated they are. K-means on scaled RFM features, k chosen via elbow + silhouette (LOOCV deliberately not used — it doesn't apply without a target variable). Runs the full pipeline twice, with and without outliers, to diagnose K-means' sensitivity to extreme spenders, then combines both results into a final 4-tier segmentation that preserves outliers as an explicit "Elite/Outlier" tier instead of letting them distort the other clusters. | `StandardScaler`, K-means, elbow method, silhouette score, outlier-sensitivity comparison |
 | 04 | **Retention Cohorts** | Builds cohorts on 28-day periods rather than calendar months (dunnhumby has no real dates) and a matrix/heatmap of the share of each cohort active per period. Because dunnhumby is a fixed two-year household panel, this measures how steadily panel households keep buying, not the retailer's customer churn. Identifies an apparent late-period drop as a window-edge artifact: the last period has only 11 days. | Cohort analysis, retention-matrix construction, heatmap diagnostics |
 | 05 | **Campaigns & Coupons** | Tests whether coupon campaigns change spending with a within-household pre/during comparison, a between-household targeted/non-targeted comparison, and a difference-in-differences that combines both, since each of the first two is vulnerable to a different confound. Ranks all 30 campaigns via a SQL window function, then tests every campaign with Holm correction and 95% confidence intervals. | Paired & Welch's t-tests, difference-in-differences, Holm correction, SQL window functions (`RANK() OVER`) |
 | 06 | **Funnel Microcase** | Independent microcase on the Cosmetics Shop event log. Measures the view → cart → purchase funnel at session level (per-user conversion is not measured), then explicitly checks whether ratios between stage totals equal true session-level conditional rates — they don't, since not every purchase session has a recorded cart event — and reports the corrected conditional rates instead. | Session-level funnel construction, conditional-rate validation against raw stage ratios |
@@ -92,9 +93,15 @@ Across the seven notebooks, four findings tie the project together:
 
 1. **Customer value is mostly a gradient, with one clearly separate group.** K-means finds a stable, low-engagement "Inactive" segment that holds regardless of how outliers are handled (named to avoid colliding with Notebook 02's differently-defined, much larger rule-based "Lost" segment), and a much less stable "High Value" tier that a handful of extreme spenders can distort substantially. The final segmentation resolves this by keeping those outliers as an explicit "Elite/Outlier" category rather than letting them warp the boundary for everyone near them. Beyond the Inactive group, the segments are best read as data-driven cut points along a value gradient: `frequency` and `monetary` are strongly correlated (r = 0.70) and silhouette scores are moderate (0.50–0.58).
 
+   ![K-means tiers with and without outliers](outputs/figures/03_cluster_comparison.png)
+
 2. **Panel households keep buying at a steady rate, with no decay.** Between 74.6% and 84.7% of each reliable cohort is active in every period from 1 to 20 (Notebook 04, Section 3), with a slight upward drift (+0.08 points per period). The one visible dip, in each cohort's final column, is a window-edge artifact: the 26th period has only 11 days. Since dunnhumby is a fixed two-year panel, this describes the behavior of panel households, not the retailer's customer churn.
 
+   ![Retention heatmap by cohort](outputs/figures/04_retention_cohort.png)
+
 3. **Campaigns don't show a clear effect on spending, and the naive comparison would have said the opposite.** Targeted households spend about twice as much as non-targeted ones during campaign windows, but they already spent $6.14/day more before their campaigns started (significant in 29 of 30 campaigns), so that gap reflects who gets targeted. Within households, spend barely changes from the pre-window to the campaign window (+$0.01/day, p = 0.84). Tested one by one with Holm correction, only campaign 18 (1,133 households) shows a significant pre/during change (+$0.62/day), and most of it was shared by non-targeted households: its difference-in-differences (+$0.27/day) doesn't survive the correction, and neither does any other campaign's.
+
+   ![Per-campaign pre/during change with 95% confidence intervals](outputs/figures/05_campaign_effect_ranking.png)
 
 4. **Randomized email campaigns do lift conversion and spend.** In the Hillstrom experiment (Notebook 07), the Mens email raises conversion from 0.57% to 1.25% (+0.68 points, 95% CI +0.50 to +0.86) and the Womens email to 0.88% (+0.31 points); both lifts in conversion and spend survive Bonferroni correction, and the spend lift comes mainly from more customers buying, not from larger baskets.
 
@@ -123,6 +130,16 @@ pip install -r requirements.txt
 cp .env.example .env   # Windows: copy .env.example .env — then edit .env with your own PostgreSQL credentials
 jupyter notebook notebooks/01_data_setup_and_loading.ipynb
 ```
+
+To re-run the notebooks without opening Jupyter, use `run_pipeline.py` from the project root, with the environment active:
+
+```bash
+python run_pipeline.py            # notebooks 02-07, against the database already loaded by 01
+python run_pipeline.py --from 1   # also reload the database from data/raw/
+python run_pipeline.py --from 6   # only the two independent microcases
+```
+
+Each notebook is executed in place, so its saved outputs and the figures in `outputs/figures/` are refreshed.
 
 ## Author
 
